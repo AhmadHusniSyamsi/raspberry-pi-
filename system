@@ -1,0 +1,466 @@
+import cv2
+import csv
+import os
+import time
+import threading
+import requests
+import numpy as np
+import RPi.GPIO as GPIO
+from datetime import datetime
+from ultralytics import YOLO
+from flask import Flask, Response, request, jsonify
+from flask_cors import CORS
+
+# ==========================================
+# 1. KONFIGURASI & SETUP  PIN
+# ==========================================
+TRIG = 23
+ECHO = 24
+RELAY_MERAH = 17
+RELAY_HIJAU = 27
+
+VERIFY_TIMEs = 0   # Waktu verifikasi sensor ultrasonic
+VERIFY_TIMEss = 3  # Waktu verifikasi YOLO stabil
+
+GPIO.setwarnings(False)
+GPIO.setmode(GPIO.BCM)
+GPIO.setup(TRIG, GPIO.OUT)
+GPIO.setup(ECHO, GPIO.IN)
+GPIO.setup(RELAY_MERAH, GPIO.OUT)
+GPIO.setup(RELAY_HIJAU, GPIO.OUT)
+
+FLASK_SERVER_URL = "http://LAPTOP-M30065UG.local:5000/api/deteksi"
+CSV_FILE = "/home/husni/yolo/hasil_deteksi.csv"
+
+# ==========================================
+# 2. SETUP FLASK & GLOBAL VARIABEL 
+# ==========================================
+app_stream = Flask(__name__)
+CORS(app_stream)
+lock = threading.Lock()
+
+output_frame = None     
+latest_frame = None     
+latest_boxes = []       
+crossing_text = ""      
+camera_ok = False
+
+
+class SystemState:
+    def __init__(self):
+        self.active = False
+        self.start_command_time = 0.0
+
+state = SystemState()
+
+# --- API CONTROL DARI WEB ---
+@app_stream.route("/control", methods=["POST"])
+def control_system():
+    global system_active
+    data = request.get_json()
+    if data and "perintah" in data:
+        if data["perintah"] == "start":
+            state.start_time = time.time()
+            state.active = True
+            print("[*] Perintah Web: SISTEM DIMULAI", flush=True)
+            return jsonify({"pesan": "Sistem Aktif"})
+            
+        elif data["perintah"] == "stop":
+            state.active = False
+            state.start_time = 0.0
+            print("[*] Perintah Web: SISTEM DIHENTIKAN", flush=True)
+            return jsonify({"pesan": "Sistem Dihentikan"})
+            
+    return jsonify({"pesan": "Perintah tidak valid!"}), 400
+
+def generate_video():
+    global output_frame, lock
+    while True:
+        with lock:
+            if output_frame is None:
+                continue
+            
+            (flag, encodedImage) = cv2.imencode(".jpg", output_frame)
+            if not flag:
+                continue
+        yield (b'--frame\r\n' b'Content-Type: image/jpeg\r\n\r\n' + bytearray(encodedImage) + b'\r\n')
+
+@app_stream.route("/stream")
+def video_feed():
+    return Response(generate_video(), mimetype="multipart/x-mixed-replace; boundary=frame")
+
+# ==========================================
+# 3. KAMERA 
+# ==========================================
+def camera_worker():
+    global latest_frame, output_frame, camera_ok, latest_boxes, crossing_text
+    print("[*] Memulai Thread Kamera Background...", flush=True)
+    cap = cv2.VideoCapture(0)
+    
+    while True:
+        if not state.active:
+            with lock:
+                off_frame = np.zeros((480, 640, 3), dtype=np.uint8)
+                cv2.putText(off_frame, "SISTEM NONAKTIF", (90, 240), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 255), 2)
+                cv2.putText(off_frame, "Tekan 'Mulai Sistem'", (110, 280), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+                output_frame = off_frame
+            latest_frame = None 
+            time.sleep(0.5)
+            continue
+        
+        ret, frame = cap.read()
+        if not ret:
+            camera_ok = False
+            with lock:
+                err_frame = np.zeros((480, 640, 3), dtype=np.uint8)
+                cv2.putText(err_frame, "KAMERA ERROR/TIDAK TERDETEKSI", (50, 240), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
+                output_frame = err_frame
+            time.sleep(0.1)
+            continue
+            
+        camera_ok = True
+        display_frame = frame.copy() 
+        
+        # Tempelkan kotak hijau
+        boxes_copy = latest_boxes[:] 
+        for (x1, y1, x2, y2, label, conf) in boxes_copy:
+            cv2.rectangle(display_frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+            cv2.putText(display_frame, f"{label} {conf:.2f}", (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+            
+        # Tempelkan Teks Status
+        if crossing_text:
+            cv2.putText(display_frame, crossing_text, (10, 50), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 3)
+            
+        with lock:
+            latest_frame = frame.copy() 
+            output_frame = display_frame 
+            
+        time.sleep(0.01)
+
+# ==========================================
+# 4. FUNGSI  (Relay, CSV, API, Sensor)
+# ==========================================
+def lampu_hijau():
+    GPIO.output(RELAY_MERAH, GPIO.LOW)
+    GPIO.output(RELAY_HIJAU, GPIO.HIGH)
+
+def lampu_merah():
+    GPIO.output(RELAY_MERAH, GPIO.HIGH)
+    GPIO.output(RELAY_HIJAU, GPIO.LOW)
+
+def init_csv():
+    if not os.path.exists(CSV_FILE):
+        with open(CSV_FILE, "w", newline="") as file:
+            writer = csv.writer(file)
+            writer.writerow(["Tanggal_Waktu", "Jarak_cm", "Kategori", "Confidence", "Durasi_Merah", "Status"])
+
+def simpan_csv(jarak, kategori, confidence, durasi_merah, status):
+    try:
+        with open(CSV_FILE, "a", newline="") as file:
+            writer = csv.writer(file)
+            writer.writerow([
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                round(jarak, 2) if jarak else 0.0,
+                kategori,
+                round(confidence, 3),
+                durasi_merah,
+                status
+            ])
+        print("[+] CSV tersimpan", flush=True)
+    except Exception as e:
+        print(f"[-] Gagal simpan CSV: {e}", flush=True)
+
+# ---> INI ADALAH FUNGSI YANG SEBELUMNYA ERROR. SEKARANG SUDAH ADA 3 PARAMETER (termasuk jarak)
+def kirim_data_ke_flask(kategori, confidence, jarak): 
+    kategori_mapped = kategori.lower().replace(" ", "_").replace("+", "dan")
+    if kategori_mapped in ["tidak_terdeteksi_yolo", "kamera_gagal"]:
+        kategori_mapped = "tidak_dikenali"
+        
+    payload = {
+        "objek": kategori_mapped,
+        "confidence": round(confidence, 3) if confidence else 0.0,
+        "jarak": round(jarak, 2) if jarak else 0.0
+    }
+    
+    try:
+        # 1. Catat waktu sebelum kirim
+        waktu_mulai = time.perf_counter() 
+        
+        response = requests.post(FLASK_SERVER_URL, json=payload, timeout=10)
+        
+        # 2. Catat waktu selesai dengan perf_counter
+        waktu_selesai = time.perf_counter() 
+        
+        if response.status_code == 200:
+            # 4. Hitung selisihnya (dalam satuan detik)
+            delay_detik = waktu_selesai - waktu_mulai
+            delay_ms = delay_detik * 1000 # Ubah ke milidetik (ms)
+            
+            print(f"[+] Data berhasil dikirim! (Delay/RTT: {delay_ms:.2f} ms)", flush=True)
+            
+    except requests.exceptions.RequestException as e:
+        print(f"[!] Error Jaringan: {e}", flush=True)
+
+def get_distance():
+    GPIO.output(TRIG, True)
+    time.sleep(0.00001)
+    GPIO.output(TRIG, False)
+
+    pulse_start = time.time()
+    pulse_end = time.time()
+    timeout = time.time() + 0.05
+
+    while GPIO.input(ECHO) == 0:
+        pulse_start = time.time()
+        if time.time() > timeout: return None
+
+    while GPIO.input(ECHO) == 1:
+        pulse_end = time.time()
+        if time.time() > timeout: return None
+
+    return round((pulse_end - pulse_start) * 17150, 2)
+
+# ==========================================
+# 5. MAIN YOLO & LOGIKA DETEKSI
+# ==========================================
+def main_yolo_loop():
+    global latest_frame, latest_boxes, crossing_text, camera_ok, lock, system_active
+    
+    print("[*] Memuat model YOLO...", flush=True)
+    model = YOLO("models/best3.onnx", task="detect")
+    init_csv()
+    
+    camera_mode = False
+    crossing_active = False
+    crossing_end_time = 0
+    
+    last_sensor_time = 0
+    sensor_detect_start = None
+    yolo_detect_start = None
+    fallback_start = None
+    stable_labels = set()
+    distance = None
+    
+    fallback_sensor_count = 0 
+    last_fallback_read = 0
+    yolo_empty_count = 0 
+    last_safe_area_time = time.time()
+    was_active = False
+
+    print("[*] Menunggu Perintah START dari Web...", flush=True)
+    lampu_hijau()
+
+    try:
+        while True:
+            if not state.active:
+                was_active = False
+                lampu_hijau()
+                crossing_active = False
+                camera_mode = False
+                latest_boxes = []
+                crossing_text = ""
+                time.sleep(0.5)
+                continue
+           # 2. Hitung delay saat sistem beralih dari NONAKTIF ke AKTIF
+            if state.active and not was_active:
+                waktu_sekarang = time.time()
+                # Pastikan nilai start_time tidak 0 (valid)
+                if state.start_time > 0.0:
+                    delay_ms = (waktu_sekarang - state.start_time) * 1000.0
+                    print(f"[!] Respons Sistem (delay startup): {delay_ms:.2f} ms", flush=True)
+                
+                was_active = True
+                
+            if camera_ok and latest_frame is not None:
+                with lock:
+                    frame_yolo = latest_frame.copy()
+                ret = True
+            else:
+                ret = False
+
+            # --- B. STATE: SEDANG MENYEBERANG (LAMPU MERAH) ---
+            if crossing_active:
+                latest_boxes = []  
+                
+                sisa = int(crossing_end_time - time.time())
+                if sisa > 0:
+                    crossing_text = f"Lampu Merah : {sisa}s" 
+                else:
+                    print("[*] Crossing selesai. Kembali ke lampu hijau.", flush=True)
+                    lampu_hijau()
+                    
+                    crossing_active = False
+                    camera_mode = False
+                    sensor_detect_start = None
+                    yolo_detect_start = None
+                    fallback_start = None
+                    stable_labels.clear()
+                    fallback_sensor_count = 0
+                    yolo_empty_count = 0
+                    last_safe_area_time = time.time()
+                    
+                    crossing_text = ""
+            
+            # --- C. STATE: MENUNGGU / DETEKSI ---
+            else:
+                if not camera_mode:
+                    if time.time() - last_sensor_time >= 0.5:
+                        distance = get_distance()
+                        last_sensor_time = time.time()
+
+                        if distance is not None:
+                            print(f"[*] Jarak Ultrasonik: {distance} cm", flush=True)
+                            
+                            if 100 <= distance <= 200:
+                                last_safe_area_time = time.time()
+                                if sensor_detect_start is None: 
+                                    sensor_detect_start = time.time()
+                                if time.time() - sensor_detect_start >= VERIFY_TIMEs:
+                                    camera_mode = True
+                                    fallback_start = time.time()
+                                    print(f"\n[!] Trigger kamera aktif! YOLO berjalan...", flush=True)
+                            else:
+                                sensor_detect_start = None
+                                
+                                if time.time() - last_safe_area_time >= 60:
+                                    if yolo_empty_count > 0:
+                                        print(f"[*] 1 menit kosong. Reset kegagalan YOLO.", flush=True)
+                                    yolo_empty_count = 0
+                                    last_safe_area_time = time.time()
+
+                elif camera_mode:
+                    if ret:
+                        # 1. Catat waktu sebelum YOLO mulai menganalisis
+                        waktu_mulai_yolo = time.time() 
+                        
+                        # Eksekusi Model YOLO
+                        results = model(frame_yolo)
+                        
+                        # 2. Catat waktu setelah YOLO selesai
+                        waktu_selesai_yolo = time.time()
+                        
+                        # 3. Hitung delay YOLO dalam milidetik (ms)
+                        delay_yolo_ms = (waktu_selesai_yolo - waktu_mulai_yolo) * 1000
+                        results = model(frame_yolo)
+                        boxes = results[0].boxes 
+                        current_labels = set()
+                        temp_boxes = []
+
+                        if len(boxes) > 0:
+                            print(f"[#] Kecepatan Proses YOLO: {delay_yolo_ms:.2f} ms", flush=True)
+                            fallback_start = None 
+                            yolo_empty_count = 0  
+                            
+                            for box in boxes:
+                                x1, y1, x2, y2 = box.xyxy[0].int().tolist()
+                                conf = float(box.conf.item())
+                                cls = int(box.cls.item())
+                                label = results[0].names[cls]
+                                current_labels.add(label)
+                                temp_boxes.append((x1, y1, x2, y2, label, conf))
+
+                            latest_boxes = temp_boxes 
+
+                            if stable_labels != current_labels:
+                                stable_labels = current_labels.copy()
+                                yolo_detect_start = time.time()
+
+                            yolo_elapsed = time.time() - yolo_detect_start
+                            
+                            if yolo_elapsed >= VERIFY_TIMEss:
+                                if current_labels == {"dewasa"}: crossing_time, kategori = 10, "Dewasa"
+                                elif "anak-anak" in current_labels and "dewasa" in current_labels: crossing_time, kategori = 15, "Anak-anak + Dewasa"
+                                elif "pengguna_kursi_roda" in current_labels and "dewasa" in current_labels: crossing_time, kategori = 15, "Kursi roda + Dewasa"
+                                elif "pengguna_kursi_roda" in current_labels and "Anak-anak" in current_labels: crossing_time, kategori = 15, "Kursi roda + Anak-anak"
+                                elif current_labels == {"anak-anak"}: crossing_time, kategori = 15, "Anak-anak"
+                                else: crossing_time, kategori = 15, "Pengguna kursi roda"
+
+                                conf_max = max(float(box.conf.item()) for box in boxes)
+                                print(f"[+] YOLO Terdeteksi: {kategori} | Merah {crossing_time} detik", flush=True)
+                                
+                                simpan_csv(distance, kategori, conf_max, crossing_time, "Sukses")
+                                kirim_data_ke_flask(kategori, conf_max, distance) # <--- Kirim 3 isian
+                                
+                                lampu_merah()
+                                crossing_active = True
+                                crossing_end_time = time.time() + crossing_time
+                                crossing_text = f"Lampu Merah : {crossing_time}s"
+                                latest_boxes = [] 
+                        
+                        else:
+                            stable_labels.clear()
+                            latest_boxes = [] 
+                            yolo_detect_start = None
+                            if fallback_start is None:
+                                fallback_start = time.time()
+                                
+                            if (time.time() - fallback_start) >= VERIFY_TIMEss:
+                                yolo_empty_count += 1
+                                
+                                if yolo_empty_count >= 3:
+                                    print(f"[!] YOLO Gagal Deteksi 3x. Fallback Merah 15 detik", flush=True)
+                                    simpan_csv(distance, "Tidak Terdeteksi YOLO", 0, 15, "Fallback YOLO 3x")
+                                    kirim_data_ke_flask("tidak_dikenali", 0.0, distance) # <--- Kirim 3 isian
+                                    
+                                    lampu_merah()
+                                    crossing_active = True
+                                    crossing_end_time = time.time() + 15
+                                    crossing_text = "CROSSING: 15s"
+                                    yolo_empty_count = 0 
+                                else:
+                                    print(f"[!] YOLO kosong (Gagal {yolo_empty_count}/3). Membatalkan kamera...", flush=True)
+                                    camera_mode = False        
+                                    sensor_detect_start = None 
+                                    fallback_start = None
+                                    fallback_sensor_count = 0
+                                    last_safe_area_time = time.time()
+
+                    elif not ret:
+                        if time.time() - last_fallback_read >= 0.5:
+                            current_distance = get_distance()
+                            last_fallback_read = time.time()
+                            
+                            if current_distance is not None:
+                                if 100 <= current_distance <= 200:
+                                    fallback_sensor_count += 1
+                                    print(f"[!] Kamera Error. Validasi objek via sensor (Hitungan: {fallback_sensor_count}/3)", flush=True)
+                                else:
+                                    print(f"[*] Objek keluar dari area. Membatalkan fallback kamera.", flush=True)
+                                    camera_mode = False
+                                    sensor_detect_start = None
+                                    fallback_sensor_count = 0
+                                    
+                            if fallback_sensor_count >= 3:
+                                print("[!] Fallback Sensor Terkonfirmasi 3x. Merah 15 detik", flush=True)
+                                simpan_csv(current_distance, "Kamera Gagal", 0, 15, "Fallback Sensor 3x")
+                                kirim_data_ke_flask("tidak_dikenali", 0.0, current_distance) # <--- Kirim 3 isian
+                                
+                                lampu_merah()
+                                crossing_active = True
+                                crossing_end_time = time.time() + 15
+                                crossing_text = "CROSSING: 15s"
+                                fallback_sensor_count = 0
+
+            time.sleep(0.01)
+
+    except KeyboardInterrupt:
+        print("[*] Program dihentikan user.", flush=True)
+    finally:
+        GPIO.cleanup()
+
+# ==========================================
+# 6. ENTRY POINT
+# ==========================================
+if __name__ == '__main__':
+    cam_t = threading.Thread(target=camera_worker)
+    cam_t.daemon = True
+    cam_t.start()
+    
+    yolo_t = threading.Thread(target=main_yolo_loop)
+    yolo_t.daemon = True
+    yolo_t.start()
+    
+    print("[*] Memulai Video Streaming Server di port 5001...", flush=True)
+    app_stream.run(host="0.0.0.0", port=5001, debug=False, threaded=True, use_reloader=False)
+
+
